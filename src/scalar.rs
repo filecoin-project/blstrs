@@ -385,15 +385,43 @@ impl Field for Scalar {
     }
 
     fn sqrt(&self) -> CtOption<Self> {
-        // (t - 1) // 2 = 6104339283789297388802252303364915521546564123189034618274734669823
-        ff::helpers::sqrt_tonelli_shanks(
-            self,
-            [
-                0x7fff_2dff_7fff_ffff,
-                0x04d0_ec02_a9de_d201,
-                0x94ce_bea4_199c_ec04,
-                0x0000_0000_39f6_d3a9,
-            ],
+        // Constant-time Tonelli-Shanks, as in `ff::helpers::sqrt_tonelli_shanks`
+        // (https://eprint.iacr.org/2012/685.pdf, page 12, algorithm 5), but computing
+        // w = self^((t - 1) // 2) with a fixed addition chain instead of `pow_vartime`.
+        let w = self.pow_t_minus1_over2();
+
+        let mut v = S;
+        let mut x = w * self;
+        let mut b = x * w;
+
+        // Initialize z as the 2^S root of unity.
+        let mut z = ROOT_OF_UNITY;
+
+        for max_v in (1..=S).rev() {
+            let mut k = 1;
+            let mut b2k = b.square();
+            let mut j_less_than_v: Choice = 1.into();
+
+            for j in 2..max_v {
+                let b2k_is_one = b2k.ct_eq(&R);
+                let squared = Scalar::conditional_select(&b2k, &z, b2k_is_one).square();
+                b2k = Scalar::conditional_select(&squared, &b2k, b2k_is_one);
+                let new_z = Scalar::conditional_select(&z, &squared, b2k_is_one);
+                j_less_than_v &= !j.ct_eq(&v);
+                k = u32::conditional_select(&j, &k, b2k_is_one);
+                z = Scalar::conditional_select(&z, &new_z, j_less_than_v);
+            }
+
+            let result = x * z;
+            x = Scalar::conditional_select(&result, &x, b.ct_eq(&R));
+            z = z.square();
+            b *= z;
+            v = k;
+        }
+
+        CtOption::new(
+            x,
+            x.square().ct_eq(self), // Only return Some if it's the square root.
         )
     }
 
@@ -691,6 +719,62 @@ impl Scalar {
     #[inline]
     pub fn square_assign(&mut self) {
         unsafe { blst_fr_sqr(&mut self.0, &self.0) };
+    }
+
+    /// Squares `self` `n` times.
+    #[inline]
+    fn square_n(&self, n: usize) -> Self {
+        let mut out = *self;
+        for _ in 0..n {
+            out.square_assign();
+        }
+        out
+    }
+
+    /// Computes `self^((t - 1) // 2)` where `t = (q - 1) >> S`, i.e.
+    /// `self^0x39f6d3a994cebea4199cec0404d0ec02a9ded2017fff2dff7fffffff`.
+    // Addition chain: 220 squarings + 35 multiplications (255 ops), from
+    // https://github.com/verifyhash/bls12-381-addition-chains (doi:10.5281/zenodo.25039706).
+    fn pow_t_minus1_over2(&self) -> Self {
+        let x = *self;
+        let t1 = x.square() * x;
+        let t2 = t1.square() * t1;
+        let t3 = t2.square();
+        let t4 = t3.square_n(3) * t2;
+        let t5 = t4.square();
+        let t6 = x * t5;
+        let t7 = t1 * t5;
+        let t8 = t7.square() * t6;
+        let t9 = t8.square_n(7) * t6;
+        let t10 = t9.square();
+        let t11 = t2 * t5;
+        let t12 = t10 * t4;
+        let a1 = t10.square_n(7) * t8;
+        let a2 = a1.square_n(9) * t4;
+        let a3 = a2.square_n(4) * t1;
+        let a4 = a3.square_n(9) * t8;
+        let a5 = a4.square_n(11) * t8;
+        let a6 = a5.square_n(2) * t7;
+        let a7 = a6.square_n(6) * x;
+        let a8 = a7.square_n(9) * t6;
+        let a9 = a8.square_n(9) * t11;
+        let a10 = a9.square_n(8) * x;
+        let a11 = a10.square_n(16) * t6;
+        let a12 = a11.square_n(8) * t11;
+        let a13 = a12.square_n(15) * t1;
+        let a14 = a13.square() * t4;
+        let a15 = a14.square_n(5) * t7;
+        let a16 = a15.square_n(11) * t9;
+        let a17 = a16.square() * t1;
+        let a18 = a17.square_n(17) * t6;
+        let a19 = a18.square() * t4;
+        let a20 = a19.square_n(5) * x;
+        let a21 = a20.square_n(12) * t9;
+        let a22 = a21.square_n(5) * t12;
+        let a23 = a22.square() * t6;
+        let a24 = a23.square_n(14) * t12;
+        let a25 = a24.square_n(5) * t1;
+        a25.square_n(13) * t12
     }
 }
 
@@ -1666,6 +1750,37 @@ mod tests {
             if sqrt.is_some().into() {
                 assert_eq!(sqrt.unwrap().square(), a);
             }
+        }
+    }
+
+    #[test]
+    fn test_scalar_pow_t_minus1_over2() {
+        // (t - 1) // 2
+        const T_MINUS1_OVER2: [u64; 4] = [
+            0x7fff_2dff_7fff_ffff,
+            0x04d0_ec02_a9de_d201,
+            0x94ce_bea4_199c_ec04,
+            0x0000_0000_39f6_d3a9,
+        ];
+
+        let mut rng = XorShiftRng::from_seed([
+            0x59, 0x62, 0xbe, 0x5d, 0x76, 0x3d, 0x31, 0x8d, 0x17, 0xdb, 0x37, 0x32, 0x54, 0x06,
+            0xbc, 0xe5,
+        ]);
+
+        for a in [
+            Scalar::ZERO,
+            Scalar::ONE,
+            -Scalar::ONE,
+            Scalar::MULTIPLICATIVE_GENERATOR,
+            Scalar::ROOT_OF_UNITY,
+        ] {
+            assert_eq!(a.pow_t_minus1_over2(), a.pow_vartime(T_MINUS1_OVER2));
+        }
+
+        for _ in 0..1000 {
+            let a = Scalar::random(&mut rng);
+            assert_eq!(a.pow_t_minus1_over2(), a.pow_vartime(T_MINUS1_OVER2));
         }
     }
 
